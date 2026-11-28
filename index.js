@@ -2,8 +2,7 @@
   Single-file Vercel Backend Handler
   Handles ALL endpoints in one place:
     - GET  /api?action=config
-    - POST /api?action=send-code
-    - POST /api?action=verify-code
+    - POST /api?action=google-login   (Google Sign-In, replaces email OTP)
     - GET  /api?action=check-session
     - GET  /api?action=rooms
     - POST /api?action=rooms
@@ -13,7 +12,9 @@
 const https = require('https');
 const crypto = require('crypto');
 
-const SERVER_SECRET = "dialcaller-super-secret-key-2026-xyz";
+// Set these in Vercel -> Project Settings -> Environment Variables
+const SERVER_SECRET = process.env.SERVER_SECRET || "dialcaller-super-secret-key-2026-xyz";
+const GOOGLE_CLIENT_ID = "550328582400-sq4or4fddtppvdqv1bjcpprp9e022u7n.apps.googleusercontent.com";
 const FB_URL = "https://izoom-dfd1b-default-rtdb.firebaseio.com";
 
 const FB_CONFIG = {
@@ -80,6 +81,28 @@ function firebaseRest(path, method = 'GET', data = null) {
   });
 }
 
+// Verifies a Google ID token via Google's tokeninfo endpoint
+function verifyGoogleIdToken(idToken) {
+  return new Promise((resolve) => {
+    const url = 'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(idToken);
+    https.get(url, r => {
+      let body = '';
+      r.on('data', c => body += c);
+      r.on('end', () => {
+        if (r.statusCode !== 200) return resolve(null);
+        try {
+          const p = JSON.parse(body);
+          const okIss = p.iss === 'accounts.google.com' || p.iss === 'https://accounts.google.com';
+          if (p.aud !== GOOGLE_CLIENT_ID || !okIss) return resolve(null);
+          if (String(p.email_verified) !== 'true' || !p.email) return resolve(null);
+          if (Number(p.exp) * 1000 < Date.now()) return resolve(null);
+          resolve({ email: p.email.toLowerCase(), name: p.name || p.email.split('@')[0], picture: p.picture || '' });
+        } catch { resolve(null); }
+      });
+    }).on('error', () => resolve(null));
+  });
+}
+
 module.exports = async (req, res) => {
   // Global CORS
   const origin = req.headers.origin || '*';
@@ -99,8 +122,7 @@ module.exports = async (req, res) => {
   if (!action) {
     const cleanPath = url.pathname.replace(/^\/api\/?/, '').replace(/\/$/, '');
     if (cleanPath === 'config') action = 'config';
-    else if (cleanPath === 'auth/send-code' || cleanPath === 'send-code') action = 'send-code';
-    else if (cleanPath === 'auth/verify-code' || cleanPath === 'verify-code') action = 'verify-code';
+    else if (cleanPath === 'auth/google' || cleanPath === 'google-login') action = 'google-login';
     else if (cleanPath === 'auth/check-session' || cleanPath === 'check-session') action = 'check-session';
     else if (cleanPath === 'rooms') action = 'rooms';
     else if (cleanPath === 'cleanup') action = 'cleanup';
@@ -120,51 +142,25 @@ module.exports = async (req, res) => {
     res.setHeader('Cache-Control', 'public, max-age=300');
     return res.status(200).json({
       appName: "DialCaller",
+      googleClientId: GOOGLE_CLIENT_ID,
       firebase: FB_CONFIG,
       turn: TURN_CONFIG
     });
   }
 
-  /* 2. SEND OTP CODE */
-  if (action === 'send-code') {
-    const { email } = body;
-    if (!email || !email.includes('@')) {
-      return res.status(400).json({ error: 'Valid email required' });
-    }
-    const cleanEmail = email.trim().toLowerCase();
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpToken = signToken({
-      email: cleanEmail,
-      code,
-      exp: Date.now() + (15 * 60 * 1000)
-    });
+  /* 2. GOOGLE LOGIN */
+  if (action === 'google-login') {
+    if (req.method !== 'POST') return res.status(405).json({ error: 'POST required' });
+    const { credential } = body;
+    if (!credential) return res.status(400).json({ error: 'Missing Google credential' });
 
-    return res.status(200).json({
-      success: true,
-      message: 'Verification code generated',
-      otpToken,
-      code
-    });
-  }
-
-  /* 3. VERIFY OTP CODE */
-  if (action === 'verify-code') {
-    const { email, code, otpToken } = body;
-    if (!email || !code || !otpToken) {
-      return res.status(400).json({ error: 'Missing email, code, or session' });
-    }
-    const cleanEmail = email.trim().toLowerCase();
-    const payload = verifyToken(otpToken);
-
-    if (!payload || payload.email !== cleanEmail) {
-      return res.status(400).json({ error: 'Code expired or invalid. Please request a new one.' });
-    }
-    if (payload.code !== String(code).trim()) {
-      return res.status(400).json({ error: 'Incorrect 6-digit code. Please try again.' });
-    }
+    const user = await verifyGoogleIdToken(credential);
+    if (!user) return res.status(401).json({ error: 'Google sign-in failed. Please try again.' });
 
     const sessionToken = signToken({
-      email: cleanEmail,
+      email: user.email,
+      name: user.name,
+      picture: user.picture,
       role: 'host',
       iat: Date.now(),
       exp: Date.now() + (7 * 24 * 60 * 60 * 1000)
@@ -173,19 +169,21 @@ module.exports = async (req, res) => {
     return res.status(200).json({
       success: true,
       token: sessionToken,
-      email: cleanEmail
+      email: user.email,
+      name: user.name,
+      picture: user.picture
     });
   }
 
-  /* 4. CHECK SESSION */
+  /* 3. CHECK SESSION */
   if (action === 'check-session') {
     if (!token) return res.status(200).json({ loggedIn: false });
     const payload = verifyToken(token);
     if (!payload || !payload.email) return res.status(200).json({ loggedIn: false });
-    return res.status(200).json({ loggedIn: true, email: payload.email });
+    return res.status(200).json({ loggedIn: true, email: payload.email, name: payload.name || payload.email.split('@')[0], picture: payload.picture || '' });
   }
 
-  /* 5. ROOMS (CREATE, LIST, DELETE) */
+  /* 4. ROOMS (CREATE, LIST, DELETE) */
   if (action === 'rooms') {
     const session = verifyToken(token);
     if (!session || !session.email) {
@@ -257,7 +255,7 @@ module.exports = async (req, res) => {
     }
   }
 
-  /* 6. CLEANUP */
+  /* 5. CLEANUP */
   if (action === 'cleanup') {
     const now = Date.now();
     const allMeta = (await firebaseRest('meta', 'GET').catch(() => ({}))) || {};
